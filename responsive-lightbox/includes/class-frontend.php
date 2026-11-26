@@ -15,6 +15,15 @@ class Responsive_Lightbox_Frontend {
 	private const URL_CACHE_MAX_ENTRIES = 256;
 	private const URL_CACHE_MAX_BYTES = 65536;
 	private const URL_CACHE_VERSION = '2.7.10';
+
+	// Image URL of a link: address, extension, query string or fragment.
+	private const IMAGE_URL_PATTERN = '/^([^"\']*?)\.(bmp|gif|jpeg|jpg|png|webp|avif)((?:[?#][^"\']*)?)$/isD';
+
+	// Video URL of a link: protocol, YouTube ID and query, Vimeo ID and query.
+	private const VIDEO_URL_PATTERN = '/^(http|https)(?::\/\/|)(?:(?:(?:youtu\.be\/|(?:www\.)?youtube\.com\/)(?:embed\/|v\/|watch\?v=)?([\w-]{11})(?:\?)?([a-z0-9;:@#&%=+\/\$_.-]*))|(?:(?:www\.)?vimeo\.com\/([0-9]+)(?:\?)?([a-z0-9;:@#&%=+\/\$_.-]*)))$/iD';
+
+	// One attribute, read the way browsers do: quoted values are consumed as a whole.
+	private const ATTRIBUTE_PATTERN = '[^\s\/>][^\s\/>=]*+(?:\s*+=\s*+(?:"[^"]*"|\'[^\']*\'|(?!["\'])[^\s>]*+))?+';
 	private $url_cache_checked_sites = [];
 
 	public $gallery_no = 0;
@@ -126,76 +135,198 @@ class Responsive_Lightbox_Frontend {
 	}
 
 	/**
-	 * Replace all title attributes of the opening anchor tag with the given attribute markup.
+	 * Find opening anchor tags with a quoted attribute.
 	 *
-	 * The opening tag is scanned attribute by attribute (quoted values are skipped as a whole),
-	 * so title attributes in any letter case, with any separator or duplicated are all replaced.
-	 * When no title exists, the markup is appended to the opening tag.
+	 * Tags are scanned attribute by attribute, so similar text inside another attribute value is
+	 * never mistaken for the attribute. As in browsers, only its first occurrence counts. Values
+	 * are returned as written, without decoding character references.
 	 *
+	 * @param string $content HTML content.
+	 * @param string $attribute Lowercase attribute name.
+	 * @return array
+	 */
+	private function find_anchors( $content, $attribute ) {
+		$anchors = [];
+
+		if ( ! preg_match_all( '/<a(?=[\s\/>])(?:[\s\/]++|' . self::ATTRIBUTE_PATTERN . ')*+>/i', $content, $tags, PREG_OFFSET_CAPTURE ) )
+			return $anchors;
+
+		foreach ( $tags[0] as $tag ) {
+			preg_match_all( '/\G[\s\/]*+(' . self::ATTRIBUTE_PATTERN . ')/', $tag[0], $matches, PREG_OFFSET_CAPTURE, 2 );
+
+			foreach ( $matches[1] as $match ) {
+				$name_length = 1 + strcspn( $match[0], " \t\n\r\f\v/>=", 1 );
+
+				if ( strtolower( substr( $match[0], 0, $name_length ) ) !== $attribute )
+					continue;
+
+				if ( preg_match( '/^\s*=\s*(["\'])(.*)\1$/sD', substr( $match[0], $name_length ), $value ) === 1 )
+					$anchors[] = [
+						'offset'	=> $tag[1],
+						'tag'		=> $tag[0],
+						'value'		=> $value[2],
+						'before'	=> substr( $tag[0], 2, $match[1] - 2 ),
+						'after'		=> (string) substr( $tag[0], $match[1] + strlen( $match[0] ), -1 )
+					];
+
+				break;
+			}
+		}
+
+		return $anchors;
+	}
+
+	/**
+	 * Get the HTML between an opening anchor tag and the next closing anchor tag.
+	 *
+	 * @param string $content HTML content.
+	 * @param array $anchor Anchor found with find_anchors().
+	 * @return string|false
+	 */
+	private function get_anchor_inner_html( $content, $anchor ) {
+		$start = $anchor['offset'] + strlen( $anchor['tag'] );
+
+		// stripos() would lowercase the whole content for every anchor
+		if ( preg_match( '/<\/a>/i', $content, $match, PREG_OFFSET_CAPTURE, $start ) !== 1 )
+			return false;
+
+		return (string) substr( $content, $start, $match[0][1] - $start );
+	}
+
+	/**
+	 * Check whether an anchor is excluded from the lightbox.
+	 *
+	 * @param WP_HTML_Tag_Processor $tag Processor stopped at the anchor.
+	 * @param bool $data_rel_only Whether to ignore rel and class opt-outs.
+	 * @return bool
+	 */
+	private function is_norl_anchor( $tag, $data_rel_only = false ) {
+		foreach ( $data_rel_only ? [ 'data-rel' ] : [ 'data-rel', 'rel' ] as $name ) {
+			$value = $tag->get_attribute( $name );
+
+			if ( is_string( $value ) && strtolower( $value ) === 'norl' )
+				return true;
+		}
+
+		if ( $data_rel_only )
+			return false;
+
+		$class = $tag->get_attribute( 'class' );
+
+		return is_string( $class ) && preg_match( '/\bnorl\b/i', $class ) === 1;
+	}
+
+	/**
+	 * Prepare titles and captions for the tag processor.
+	 *
+	 * Titles and captions are stored with character references. Since WordPress 6.9 the tag processor
+	 * encodes those again, so it receives tokens which are replaced with esc_attr() output afterwards.
+	 *
+	 * @param string $html HTML the tokens must not occur in.
+	 * @param array $texts Texts by name.
+	 * @return array Tokens by name and escaped texts by token.
+	 */
+	private function prepare_link_texts( $html, $texts ) {
+		$tokens = $values = [];
+
+		foreach ( $texts as $name => $text ) {
+			$number = 0;
+
+			do {
+				$token = 'rl-text-' . $name . '-' . $number++ . '-';
+			} while ( strpos( $html, $token ) !== false );
+
+			$tokens[$name] = $token;
+			$values[$token] = esc_attr( $text );
+		}
+
+		return [ $tokens, $values ];
+	}
+
+	/**
+	 * Filter a link.
+	 *
+	 * Released add-ons and custom code find attributes with regular expressions, which also match
+	 * similar text inside other attribute values. Such text is written with character references
+	 * before they run, browsers read the same values.
+	 *
+	 * @param string $hook Filter name.
 	 * @param string $link Link HTML.
-	 * @param string $attributes Safe attribute markup to use instead of the title.
+	 * @param array $args Link arguments.
 	 * @return string
 	 */
-	private function replace_link_title( $link, $attributes ) {
-		if ( preg_match( '/<a(?=[\s\/>])/i', $link, $match, PREG_OFFSET_CAPTURE ) !== 1 )
+	private function filter_link( $hook, $link, $args ) {
+		if ( ! has_filter( $hook ) )
 			return $link;
 
-		$whitespace = " \t\n\r\f";
-		$length = strlen( $link );
-		$offset = $match[0][1] + 2;
-		$titles = [];
+		// only the first tag, later ones could be text inside an attribute value
+		$encoded = preg_replace_callback( '/\A([^<]*<a(?=[\s\/>]))((?:[\s\/]++|' . self::ATTRIBUTE_PATTERN . ')*+)>/i', function ( $tag ) {
+			return $tag[1] . $this->encode_attribute_text( $tag[2] ) . '>';
+		}, $link );
 
-		while ( true ) {
-			// skip attribute separators
-			$offset += strspn( $link, $whitespace . '/', $offset );
+		return apply_filters( $hook, is_string( $encoded ) ? $encoded : $link, $args );
+	}
 
-			// unterminated opening tag
-			if ( $offset >= $length )
-				return $link;
+	/**
+	 * Write attribute-like text and angle brackets inside attribute values so that only real attributes look like one.
+	 *
+	 * @param string $attributes Attributes of a tag.
+	 * @return string
+	 */
+	private function encode_attribute_text( $attributes ) {
+		$encoded = preg_replace_callback( '/' . self::ATTRIBUTE_PATTERN . '/', function ( $attribute ) {
+			// unquoted values follow the equals sign directly
+			if ( preg_match( '/^([^\s\/>][^\s\/>=]*\s*=\s*)(["\'])(.*)\2$/sD', $attribute[0], $parts ) !== 1 )
+				return preg_replace( '/^([^\s\/>][^\s\/>=]*)\s*=\s+(?!["\'])/', '$1=', $attribute[0] );
 
-			if ( $link[$offset] === '>' )
-				break;
+			$value = str_replace( [ '<', '>' ], [ '&lt;', '&gt;' ], $parts[3] );
 
-			// attribute name, first character always belongs to the name
-			$start = $offset;
-			$offset += 1 + strcspn( $link, $whitespace . '/>=', $offset + 1 );
-			$name = strtolower( substr( $link, $start, $offset - $start ) );
-			$name_end = $offset;
+			// names without an ampersand, a following character can change references that lack a semicolon
+			$value = preg_replace( '/([\s"\']\/*[^\s"\'<>\/=&]+\s*)=/', '$1&#061;', $value );
 
-			// attribute value
-			$offset += strspn( $link, $whitespace, $offset );
+			return is_string( $value ) ? $parts[1] . $parts[2] . $value . $parts[2] : $attribute[0];
+		}, $attributes );
 
-			if ( $offset < $length && $link[$offset] === '=' ) {
-				$offset++;
-				$offset += strspn( $link, $whitespace, $offset );
+		return is_string( $encoded ) ? $encoded : $attributes;
+	}
 
-				if ( $offset < $length && ( $link[$offset] === '"' || $link[$offset] === "'" ) ) {
-					$quote_end = strpos( $link, $link[$offset], $offset + 1 );
+	/**
+	 * Set attributes of WooCommerce product anchors.
+	 *
+	 * Anchors which already have a data-rel attribute are product anchors. Without any, the first
+	 * linked anchor is used.
+	 *
+	 * @param string $html Product image HTML.
+	 * @param array $attributes Attribute values.
+	 * @param bool $marked_only Whether to ignore anchors without data-rel.
+	 * @return string
+	 */
+	private function update_product_anchors( $html, $attributes, $marked_only = false ) {
+		foreach ( $marked_only ? [ 'data-rel' ] : [ 'data-rel', 'href' ] as $marker ) {
+			$tag = new WP_HTML_Tag_Processor( $html );
+			$found = false;
 
-					// unterminated quoted value
-					if ( $quote_end === false )
-						return $link;
+			while ( $tag->next_tag( 'A' ) ) {
+				if ( $tag->get_attribute( $marker ) === null )
+					continue;
 
-					$offset = $quote_end + 1;
-				} else
-					$offset += strcspn( $link, $whitespace . '>', $offset );
-			} else
-				$offset = $name_end;
+				$found = true;
 
-			if ( $name === 'title' )
-				$titles[] = [ $start, $offset - $start ];
+				foreach ( $attributes as $name => $value ) {
+					// also drops duplicates
+					$tag->remove_attribute( $name );
+					$tag->set_attribute( $name, $value );
+				}
+
+				if ( $marker === 'href' )
+					break;
+			}
+
+			if ( $found )
+				return $tag->get_updated_html();
 		}
 
-		// no title, append it
-		if ( empty( $titles ) )
-			return substr_replace( $link, ' ' . $attributes, $offset, 0 );
-
-		// remove duplicates from the end, then replace the first title in place
-		for ( $i = count( $titles ) - 1; $i > 0; $i-- ) {
-			$link = substr_replace( $link, '', $titles[$i][0], $titles[$i][1] );
-		}
-
-		return substr_replace( $link, $attributes, $titles[0][0], $titles[0][1] );
+		return $html;
 	}
 
 	/**
@@ -233,43 +364,32 @@ class Responsive_Lightbox_Frontend {
 			$args['settings']['plugin']['images_as_gallery'] = true;
 
 		// search for links containing data-rl_content attribute
-		preg_match_all( '/<a[^>]*?\bdata-rl_content=(["\'])(.*?)\1[^>]*?>/i', $content, $links );
+		$source_content = $content;
+		$offset_adjustment = 0;
 
-		// found any links?
-		if ( ! empty ( $links[0] ) ) {
-			$source_content = $content;
-			$search_offset = 0;
-			$offset_adjustment = 0;
-			foreach ( $links[0] as $link_number => $link ) {
-				$link_offset = strpos( $source_content, $link, $search_offset );
-				if ( $link_offset === false )
-					continue;
+		foreach ( $this->find_anchors( $source_content, 'data-rl_content' ) as $link_number => $anchor ) {
+			// set content type
+			$args['content'] = $anchor['value'];
 
-				$search_offset = $link_offset + strlen( $link );
+			// set link number
+			$args['link_number'] = $link_number;
 
-				// set content type
-				$args['content'] = $links[2][$link_number];
-
-				// set link number
-				$args['link_number'] = $link_number;
-
-				// update link
-				$replacement = $this->lightbox_content_link( $link, $args );
-				$content = substr_replace( $content, $replacement, $link_offset + $offset_adjustment, strlen( $link ) );
-				$offset_adjustment += strlen( $replacement ) - strlen( $link );
-			}
+			// update link
+			$replacement = $this->lightbox_content_link( $anchor['tag'], $args );
+			$content = substr_replace( $content, $replacement, $anchor['offset'] + $offset_adjustment, strlen( $anchor['tag'] ) );
+			$offset_adjustment += strlen( $replacement ) - strlen( $anchor['tag'] );
 		}
 
 		// images
 		if ( $args['settings']['plugin']['image_links'] || $args['settings']['plugin']['images_as_gallery'] || $args['settings']['plugin']['force_custom_gallery'] ) {
-			// search for image links
-			preg_match_all( '/<a([^>]*?)\bhref=(["\'])([^"\']*?)\.(bmp|gif|jpeg|jpg|png|webp|avif)((?:[?#][^"\']*?)?)\2(.*?)>(.*?)<\/a>/is', $content, $links );
+			// search for links
+			$anchors = $this->find_anchors( $content, 'href' );
 
 			// found any links?
-			if ( ! empty ( $links[0] ) ) {
+			if ( ! empty( $anchors ) ) {
 				$source_content = $content;
-				$search_offset = 0;
 				$offset_adjustment = 0;
+				$next_link_number = 0;
 
 				// generate hash for single images gallery
 				if ( $args['settings']['plugin']['images_as_gallery'] )
@@ -277,32 +397,43 @@ class Responsive_Lightbox_Frontend {
 				else
 					$args['rel_hash'] = '';
 
-				foreach ( $links[0] as $link_number => $link ) {
-					$link_offset = strpos( $source_content, $link, $search_offset );
-
-					if ( $link_offset === false )
+				foreach ( $anchors as $anchor ) {
+					// image link?
+					if ( preg_match( self::IMAGE_URL_PATTERN, $anchor['value'], $url ) !== 1 )
 						continue;
 
-					$search_offset = $link_offset + strlen( $link );
+					$inner_html = $this->get_anchor_inner_html( $source_content, $anchor );
 
-					if ( $this->is_nested_anchor_context( $source_content, $link_offset, $links[7][$link_number] ) )
+					// unclosed link?
+					if ( $inner_html === false )
+						continue;
+
+					$link_number = $next_link_number++;
+
+					if ( $this->is_nested_anchor_context( $source_content, $anchor['offset'], $inner_html ) )
+						continue;
+
+					$link = substr( $source_content, $anchor['offset'], strlen( $anchor['tag'] . $inner_html ) + 4 );
+					$tag = new WP_HTML_Tag_Processor( $link );
+
+					if ( ! $tag->next_tag( 'A' ) )
 						continue;
 
 					// get attachment id
-					$args['image_id'] = $this->get_attachment_id_by_url( $links[3][$link_number] . '.' . $links[4][$link_number] );
+					$args['image_id'] = $this->get_attachment_id_by_url( $url[1] . '.' . $url[2] );
 
 					// set link number
 					$args['link_number'] = $link_number;
 
 					// link parts
-					$args['link_parts'] = [ $links[1][$link_number], $links[3][$link_number], $links[4][$link_number], $links[5][$link_number], $links[6][$link_number], $links[7][$link_number] ];
+					$args['link_parts'] = [ $anchor['before'], $url[1], $url[2], $url[3], $anchor['after'], $inner_html ];
 
 					// get title type
 					$title_arg = $args['settings']['plugin']['force_custom_gallery'] ? $args['settings']['plugin']['gallery_image_title'] : $args['settings']['plugin']['image_title'];
 
 					// update title if needed
 					if ( $title_arg !== 'default' && $args['image_id'] )
-						$args['title'] = $this->get_attachment_title( $args['image_id'], apply_filters( 'rl_lightbox_attachment_image_title_arg', $title_arg, $args['image_id'], $links[3][$link_number] . '.' . $links[4][$link_number] ) );
+						$args['title'] = $this->get_attachment_title( $args['image_id'], apply_filters( 'rl_lightbox_attachment_image_title_arg', $title_arg, $args['image_id'], $url[1] . '.' . $url[2] ) );
 					else
 						$args['title'] = '';
 
@@ -311,12 +442,12 @@ class Responsive_Lightbox_Frontend {
 
 					// update caption if needed
 					if ( $caption_arg !== 'default' && $args['image_id'] )
-						$args['caption'] = $this->get_attachment_title( $args['image_id'], apply_filters( 'rl_lightbox_attachment_image_title_arg', $caption_arg, $args['image_id'], $links[3][$link_number] . '.' . $links[4][$link_number] ) );
+						$args['caption'] = $this->get_attachment_title( $args['image_id'], apply_filters( 'rl_lightbox_attachment_image_title_arg', $caption_arg, $args['image_id'], $url[1] . '.' . $url[2] ) );
 					else
 						$args['caption'] = '';
 
 					// rl gallery link?
-					if ( preg_match( '/class="(?:.*?)rl-gallery-link[^"]*?"/i', $links[1][$link_number] ) === 1 || preg_match( '/class="(?:.*?)rl-gallery-link[^"]*?"/i', $links[6][$link_number] ) === 1 ) {
+					if ( stripos( (string) $tag->get_attribute( 'class' ), 'rl-gallery-link' ) !== false ) {
 						// update link allowing only filter to run, bypass default changes
 						$replacement = $this->lightbox_image_link( $link, $args, true );
 					} else {
@@ -324,7 +455,7 @@ class Responsive_Lightbox_Frontend {
 						$replacement = $this->lightbox_image_link( $link, $args );
 					}
 
-					$content = substr_replace( $content, $replacement, $link_offset + $offset_adjustment, strlen( $link ) );
+					$content = substr_replace( $content, $replacement, $anchor['offset'] + $offset_adjustment, strlen( $link ) );
 					$offset_adjustment += strlen( $replacement ) - strlen( $link );
 				}
 			}
@@ -332,47 +463,58 @@ class Responsive_Lightbox_Frontend {
 
 		// videos
 		if ( $args['settings']['plugin']['videos'] && rl_current_lightbox_supports( 'video' ) ) {
-			// search for video links
-			preg_match_all('/<a([^>]*?)\bhref=(["\'])((http|https)(?::\/\/|)(?:(?:(?:youtu\.be\/|(?:www\.)?youtube\.com\/)(?:embed\/|v\/|watch\?v=)?([\w-]{11})(?:\?)?([a-z0-9;:@#&%=+\/\$_.-]*))|(?:(?:www\.)?vimeo\.com\/([0-9]+)(?:\?)?([a-z0-9;:@#&%=+\/\$_.-]*))))\2(.*?)>(.*?)<\/a>/i', $content, $links );
+			// search for links
+			$anchors = $this->find_anchors( $content, 'href' );
 
 			// set empty video arguments
 			$args['video_id'] = $args['video_type'] = $args['video_query'] = $args['video_protocol'] = '';
 
 			// found any links?
-			if ( ! empty ( $links[0] ) ) {
+			if ( ! empty( $anchors ) ) {
 				$source_content = $content;
-				$search_offset = 0;
 				$offset_adjustment = 0;
-				foreach ( $links[0] as $link_number => $link ) {
-					$link_offset = strpos( $source_content, $link, $search_offset );
-					if ( $link_offset === false )
+				$next_link_number = 0;
+
+				foreach ( $anchors as $anchor ) {
+					// video link?
+					if ( preg_match( self::VIDEO_URL_PATTERN, $anchor['value'], $url ) !== 1 )
 						continue;
 
-					$search_offset = $link_offset + strlen( $link );
+					$inner_html = $this->get_anchor_inner_html( $source_content, $anchor );
+
+					// unclosed or multiline link?
+					if ( $inner_html === false || strpos( $anchor['after'] . $inner_html, "\n" ) !== false )
+						continue;
+
+					$link = substr( $source_content, $anchor['offset'], strlen( $anchor['tag'] . $inner_html ) + 4 );
+					$tag = new WP_HTML_Tag_Processor( $link );
+
+					if ( ! $tag->next_tag( 'A' ) )
+						continue;
 
 					// youtube?
-					if ( $links[5][$link_number] !== '' ) {
-						$args['video_id'] = $links[5][$link_number];
+					if ( $url[2] !== '' ) {
+						$args['video_id'] = $url[2];
 						$args['video_type'] = 'youtube';
-						$args['video_query'] = $links[6][$link_number];
+						$args['video_query'] = $url[3];
 					// vimeo?
-					} elseif ( $links[7][$link_number] !== '' ) {
-						$args['video_id'] = $links[7][$link_number];
+					} elseif ( $url[4] !== '' ) {
+						$args['video_id'] = $url[4];
 						$args['video_type'] = 'vimeo';
-						$args['video_query'] = $links[8][$link_number];
+						$args['video_query'] = $url[5];
 					}
 
 					// set video protocol
-					$args['video_protocol'] = $links[4][$link_number];
+					$args['video_protocol'] = $url[1];
 
 					// set link number
-					$args['link_number'] = $link_number;
+					$args['link_number'] = $next_link_number++;
 
 					// link parts
-					$args['link_parts'] = [ $links[1][$link_number], $links[3][$link_number], $links[9][$link_number], $links[10][$link_number] ];
+					$args['link_parts'] = [ $anchor['before'], $anchor['value'], $anchor['after'], $inner_html ];
 
 					// rl gallery link?
-					if ( preg_match( '/class="(?:.*?)rl-gallery-link[^"]*?"/i', $links[1][$link_number] ) === 1 || preg_match( '/class="(?:.*?)rl-gallery-link[^"]*?"/i', $links[9][$link_number] ) === 1 ) {
+					if ( stripos( (string) $tag->get_attribute( 'class' ), 'rl-gallery-link' ) !== false ) {
 						// update link allowing only filter to run, bypass default changes
 						$replacement = $this->lightbox_video_link( $link, $args, true );
 					} else {
@@ -380,7 +522,7 @@ class Responsive_Lightbox_Frontend {
 						$replacement = $this->lightbox_video_link( $link, $args );
 					}
 
-					$content = substr_replace( $content, $replacement, $link_offset + $offset_adjustment, strlen( $link ) );
+					$content = substr_replace( $content, $replacement, $anchor['offset'] + $offset_adjustment, strlen( $link ) );
 					$offset_adjustment += strlen( $replacement ) - strlen( $link );
 				}
 			}
@@ -399,36 +541,28 @@ class Responsive_Lightbox_Frontend {
 	 */
 	public function lightbox_video_link( $link, $args, $only_filter = false ) {
 		if ( ! $only_filter ) {
-			// link already contains data-rel attribute?
-			if ( preg_match( '/<a[^>]*?\bdata-rel=(["\'])(.*?)\1[^>]*?>/is', $link, $result ) === 1 ) {
-				// allow to modify link?
-				if ( $result[2] !== 'norl' ) {
-					// swipebox video fix
-						if ( $args['script'] === 'swipebox' && $args['video_type'] === 'vimeo' )
-							$link = preg_replace_callback( '/(<a[^>]*?\bhref=)(["\'])(.*?)\2/is', function ( $matches ) use ( $args ) {
-								return $matches[1] . $matches[2] . esc_attr( add_query_arg( 'width', $args['settings']['script']['video_max_width'], html_entity_decode( $matches[3], ENT_QUOTES, get_bloginfo( 'charset' ) ) ) ) . $matches[2];
-							}, $link, 1 );
+			$tag = new WP_HTML_Tag_Processor( $link );
+			if ( ! $tag->next_tag( 'A' ) )
+				return $this->filter_link( 'rl_lightbox_video_link', $link, $args );
 
-					// replace data-rel
-					$link = preg_replace( '/\bdata-rel=(["\'])(.*?)\1/is', 'data-rel="' . esc_attr( $args['selector'] ) . '-video-' . (int) $args['link_number'] . '"', $link, 1 );
+			// preserve explicit opt-outs
+			if ( $this->is_norl_anchor( $tag, true ) )
+				return $this->filter_link( 'rl_lightbox_video_link', $link, $args );
 
-					if ( $args['script'] === 'magnific' )
-						$link = preg_replace( '/(<a.*?)>/is', '$1 data-magnific_type="video">', $link );
-				}
-			} else {
-				// swipebox video fix
-				if ( $args['script'] === 'swipebox' && $args['video_type'] === 'vimeo' )
-					$args['link_parts'][1] = add_query_arg( 'width', $args['settings']['script']['video_max_width'], $args['link_parts'][1] );
-
-				// add data-rel
-				$link = '<a' . $args['link_parts'][0] . 'href="' . $args['link_parts'][1] . '" data-rel="' . esc_attr( $args['selector'] ) . '-video-' . (int) $args['link_number'] . '"' . $args['link_parts'][2] . '>' . $args['link_parts'][3] . '</a>';
-
-				if ( $args['script'] === 'magnific' )
-					$link = preg_replace( '/(<a.*?)>/is', '$1 data-magnific_type="video">', $link );
+			if ( $args['script'] === 'swipebox' && $args['video_type'] === 'vimeo' ) {
+				$href = $tag->get_attribute( 'href' );
+				if ( is_string( $href ) )
+					$tag->set_attribute( 'href', add_query_arg( 'width', $args['settings']['script']['video_max_width'], $href ) );
 			}
+
+			$tag->set_attribute( 'data-rel', $args['selector'] . '-video-' . (int) $args['link_number'] );
+			if ( $args['script'] === 'magnific' )
+				$tag->set_attribute( 'data-magnific_type', 'video' );
+
+			$link = $tag->get_updated_html();
 		}
 
-		return apply_filters( 'rl_lightbox_video_link', $link, $args );
+		return $this->filter_link( 'rl_lightbox_video_link', $link, $args );
 	}
 
 	/**
@@ -444,35 +578,36 @@ class Responsive_Lightbox_Frontend {
 			if ( isset( $_GET['rl_gallery_no'], $_GET['rl_page'] ) )
 				$this->gallery_no = (int) $_GET['rl_gallery_no'];
 
-			// preserve explicit opt-outs without adding lightbox attributes or title/caption data
-			if ( preg_match( '/<a[^>]*?\b(?:data-rel|rel)=(["\'])norl\1[^>]*?>/is', $link ) === 1 || preg_match( '/<a[^>]*?\bclass=(["\'])(?:(?!\1).)*?\bnorl\b(?:(?!\1).)*?\1[^>]*?>/is', $link ) === 1 )
-				return apply_filters( 'rl_lightbox_image_link', $link, $args );
+			$tag = new WP_HTML_Tag_Processor( $link );
+			if ( ! $tag->next_tag( 'A' ) )
+				return $this->filter_link( 'rl_lightbox_image_link', $link, $args );
 
-			// link already contains data-rel attribute?
-			if ( preg_match( '/<a[^>]*?\bdata-rel=(["\'])(.*?)\1[^>]*?>/is', $link, $result ) === 1 ) {
-				// allow to modify link?
-				if ( $result[2] !== 'norl' ) {
-				// gallery?
-					if ( $args['settings']['plugin']['images_as_gallery'] || $args['settings']['plugin']['force_custom_gallery'] )
-						$link = preg_replace( '/\bdata-rel=(["\'])(.*?)\1/is', 'data-rel="' . esc_attr( $args['selector'] ) . '-gallery-' . esc_attr( base64_encode( sanitize_text_field( $result[2] ) ) ) . '" data-rl_title="__RL_IMAGE_TITLE__" data-rl_caption="__RL_IMAGE_CAPTION__"' . ( $args['script'] === 'magnific' ? ' data-magnific_type="gallery"' : '' ) . ( $args['script'] === 'imagelightbox' ? ' data-imagelightbox="' . (int) $args['link_number'] . '"' : '' ), $link, 1 );
-					// single image
-					else
-						$link = preg_replace( '/\bdata-rel=(["\'])(.*?)\1/is', 'data-rel="' . esc_attr( $args['selector'] ) . '-image-' . esc_attr( base64_encode( sanitize_text_field( $result[2] ) ) ) . '"' . ( $args['script'] === 'magnific' ? ' data-magnific_type="image"' : '' ) . ( $args['script'] === 'imagelightbox' ? ' data-imagelightbox="' . (int) $args['link_number'] . '"' : '' ) . ' data-rl_title="__RL_IMAGE_TITLE__" data-rl_caption="__RL_IMAGE_CAPTION__"', $link, 1 );
-				}
-			// link without data-rel
+			// preserve explicit opt-outs without adding lightbox attributes or title/caption data
+			if ( $this->is_norl_anchor( $tag ) )
+				return $this->filter_link( 'rl_lightbox_image_link', $link, $args );
+
+			$data_rel = $tag->get_attribute( 'data-rel' );
+
+			if ( is_string( $data_rel ) ) {
+				$group = base64_encode( sanitize_text_field( $data_rel ) );
+				$is_gallery = $args['settings']['plugin']['images_as_gallery'] || $args['settings']['plugin']['force_custom_gallery'];
+				$rel = $args['selector'] . ( $is_gallery ? '-gallery-' : '-image-' ) . $group;
+				$magnific_type = $is_gallery ? 'gallery' : 'image';
+			} elseif ( $args['settings']['plugin']['force_custom_gallery'] ) {
+				$rel = $args['selector'] . '-gallery-' . (int) $this->gallery_no;
+				$magnific_type = 'gallery';
+				if ( $tag->get_attribute( 'rel' ) !== null )
+					$tag->remove_attribute( 'rel' );
 			} else {
-				// force images?
-				if ( $args['settings']['plugin']['force_custom_gallery'] ) {
-					// link already contains rel attribute?
-					if ( preg_match( '/<a[^>]*?\brel=(["\'])(.*?)\1[^>]*?>/is', $link, $result ) === 1 ) {
-						// allow to modify link?
-						if ( $result[2] !== 'norl' )
-							$link = preg_replace( '/\brel=(["\'])(.*?)\1/is', 'data-rel="' . esc_attr( $args['selector'] ) . '-gallery-' . (int) $this->gallery_no . '" data-rl_title="__RL_IMAGE_TITLE__" data-rl_caption="__RL_IMAGE_CAPTION__"' . ( $args['script'] === 'magnific' ? ' data-magnific_type="gallery"' : '' ) . ( $args['script'] === 'imagelightbox' ? ' data-imagelightbox="' . (int) $args['link_number'] . '"' : '' ), $link, 1 );
-					} else
-						$link = '<a' . $args['link_parts'][0] . ' href="' . $args['link_parts'][1] . '.' . $args['link_parts'][2] . $args['link_parts'][3] . '" data-rel="' . esc_attr( $args['selector'] ) . '-gallery-' . (int) $this->gallery_no . '" data-rl_title="__RL_IMAGE_TITLE__" data-rl_caption="__RL_IMAGE_CAPTION__"' . ( $args['script'] === 'magnific' ? ' data-magnific_type="gallery"' : '' ) . ( $args['script'] === 'imagelightbox' ? ' data-imagelightbox="' . (int) $args['link_number'] . '"' : '' ) . $args['link_parts'][4] . '>' . $args['link_parts'][5] . '</a>';
-				} else
-					$link = '<a' . $args['link_parts'][0] . 'href="' . $args['link_parts'][1] . '.' . $args['link_parts'][2] . $args['link_parts'][3] . '"' . $args['link_parts'][4] . ' data-rel="' . esc_attr( $args['selector'] ) . ( $args['settings']['plugin']['images_as_gallery'] ? esc_attr( $args['rel_hash'] ) : '-image-' . (int) $args['link_number'] ) . '"' . ( $args['script'] === 'magnific' ? ' data-magnific_type="image"' : '' ) . ( $args['script'] === 'imagelightbox' ? ' data-imagelightbox="' . (int) $args['link_number'] . '"' : '' ) . ' data-rl_title="__RL_IMAGE_TITLE__" data-rl_caption="__RL_IMAGE_CAPTION__">' . $args['link_parts'][5] . '</a>';
+				$rel = $args['selector'] . ( $args['settings']['plugin']['images_as_gallery'] ? $args['rel_hash'] : '-image-' . (int) $args['link_number'] );
+				$magnific_type = 'image';
 			}
+
+			$tag->set_attribute( 'data-rel', $rel );
+			if ( $args['script'] === 'magnific' )
+				$tag->set_attribute( 'data-magnific_type', $magnific_type );
+			if ( $args['script'] === 'imagelightbox' )
+				$tag->set_attribute( 'data-imagelightbox', (string) (int) $args['link_number'] );
 
 			// prepare title and caption
 			$title = trim ( nl2br( $args['title'] ) );
@@ -483,17 +618,16 @@ class Responsive_Lightbox_Frontend {
 				$caption = wp_strip_all_tags( $caption, true );
 			}
 
-			// use safe replacement for data-rl_title and data-rl_caption
-			$link = str_replace( '__RL_IMAGE_TITLE__', esc_attr( $title ), str_replace( '__RL_IMAGE_CAPTION__', esc_attr( $caption ), $link ) );
+			list( $tokens, $texts ) = $this->prepare_link_texts( $link, [ 'title' => $title, 'caption' => $caption ] );
 
-			// replace existing title attributes or add a new one
-			$link = $this->replace_link_title( $link, 'title="__RL_IMAGE_TITLE__"' );
-
-			// last safe replacement for title
-			$link = str_replace( '__RL_IMAGE_TITLE__', esc_attr( $title ), $link );
+			$tag->set_attribute( 'data-rl_title', $tokens['title'] );
+			$tag->set_attribute( 'data-rl_caption', $tokens['caption'] );
+			$tag->remove_attribute( 'title' );
+			$tag->set_attribute( 'title', $tokens['title'] );
+			$link = strtr( $tag->get_updated_html(), $texts );
 		}
 
-		return apply_filters( 'rl_lightbox_image_link', $link, $args );
+		return $this->filter_link( 'rl_lightbox_image_link', $link, $args );
 	}
 
 	/**
@@ -546,6 +680,10 @@ class Responsive_Lightbox_Frontend {
 	 * @return string
 	 */
 	public function lightbox_gallery_link( $link, $args ) {
+		$tag = new WP_HTML_Tag_Processor( $link );
+		if ( ! $tag->next_tag( 'A' ) )
+			return $this->filter_link( 'rl_lightbox_gallery_link', $link, $args );
+
 		// gallery image title
 		$title = ! empty( $args['title'] ) ? $args['title'] : '';
 
@@ -564,17 +702,13 @@ class Responsive_Lightbox_Frontend {
 		if ( ! rl_current_lightbox_supports( 'html_caption' ) )
 			$title = wp_strip_all_tags( $title, true );
 
-		// use safe replacement for title and data-rl_title
-		$link = str_replace( '__RL_IMAGE_TITLE__', esc_attr( $title ), $this->replace_link_title( $link, 'title="__RL_IMAGE_TITLE__" data-rl_title="__RL_IMAGE_TITLE__"' ) );
+		list( $tokens, $texts ) = $this->prepare_link_texts( $link, [ 'title' => $title ] );
 
-		// add class if needed
-		if ( preg_match( '/<a[^>]*?\sclass=(["\']).*?\1[^>]*?>/is', $link ) === 1 )
-			$link = preg_replace_callback( '/(<a[^>]*?\sclass=)(["\'])(.*?)\2/is', function ( $matches ) {
-				// normalize to double quotes without letting a single-quoted value break out
-				return $matches[1] . '"' . ( $matches[2] === "'" ? str_replace( '"', '&quot;', $matches[3] ) : $matches[3] ) . ' rl-gallery-link"';
-			}, $link, 1 );
-		else
-			$link = preg_replace( '/(<a.*?)>/s', '$1 class="rl-gallery-link">', $link );
+		$tag->remove_attribute( 'title' );
+		$tag->set_attribute( 'title', $tokens['title'] );
+		$tag->set_attribute( 'data-rl_title', $tokens['title'] );
+		$tag->add_class( 'rl-gallery-link' );
+		$link = strtr( $tag->get_updated_html(), $texts );
 
 		// gallery image caption
 		$caption = ! empty( $args['caption'] ) ? $args['caption'] : '';
@@ -594,18 +728,17 @@ class Responsive_Lightbox_Frontend {
 		if ( ! rl_current_lightbox_supports( 'html_caption' ) )
 			$caption = wp_strip_all_tags( $caption, true );
 
-		// use safe replacement for data-rl_caption
-		$link = str_replace( '__RL_IMAGE_CAPTION__', esc_attr( $caption ), preg_replace( '/(<a.*?)>/s', '$1 data-rl_caption="__RL_IMAGE_CAPTION__">', $link ) );
+		list( $tokens, $texts ) = $this->prepare_link_texts( $link, [ 'caption' => $caption ] );
+
+		$tag = new WP_HTML_Tag_Processor( $link );
+		$tag->next_tag( 'A' );
+		$tag->set_attribute( 'data-rl_caption', $tokens['caption'] );
 
 		if ( isset( $_GET['rl_gallery_no'], $_GET['rl_page'] ) )
 			$this->gallery_no = (int) $_GET['rl_gallery_no'];
 
-		// link already contains data-rel attribute?
-		if ( preg_match( '/<a[^>]*?\bdata-rel=(["\'])(.*?)\1[^>]*?>/is', $link, $result ) === 1 ) {
-			if ( $result[2] !== 'norl' )
-				$link = preg_replace( '/\bdata-rel=(["\'])(.*?)\1/is', 'data-rel="' . esc_attr( $args['selector'] ) . '-gallery-' . (int) $this->gallery_no . '"', $link, 1 );
-		} else
-			$link = preg_replace( '/(<a.*?)>/s', '$1 data-rel="' . esc_attr( $args['selector'] ) . '-gallery-' . (int) $this->gallery_no . '">', $link );
+		if ( ! $this->is_norl_anchor( $tag, true ) )
+			$tag->set_attribute( 'data-rel', $args['selector'] . '-gallery-' . (int) $this->gallery_no );
 
 		if ( ! ( isset( $args['link'] ) && $args['link'] !== 'file' ) ) {
 			// gallery image size
@@ -613,22 +746,17 @@ class Responsive_Lightbox_Frontend {
 				if ( empty( $args['src'] ) )
 					$args['src'] = wp_get_attachment_image_src( $args['image_id'], $args['settings']['plugin']['gallery_image_size'] );
 
-				// valid source?
-				if ( ! empty( $args['src'][0] ) ) {
-					if ( preg_match( '/<a[^>]*?\bhref=(["\']).*?\1[^>]*?>/is', $link ) === 1 )
-						$link = preg_replace_callback( '/(<a[^>]*?\bhref=)(["\']).*?\2/is', function ( $matches ) use ( $args ) {
-							return $matches[1] . $matches[2] . esc_attr( $args['src'][0] ) . $matches[2];
-						}, $link, 1 );
-					else
-						$link = preg_replace( '/(<a.*?)>/', '$1 href="' . $args['src'][0] . '">', $link );
-				}
+				if ( ! empty( $args['src'][0] ) )
+					$tag->set_attribute( 'href', $args['src'][0] );
 			}
 
 			if ( $args['script'] === 'magnific' )
-				$link = preg_replace( '/(<a.*?)>/is', '$1 data-magnific_type="gallery">', $link );
+				$tag->set_attribute( 'data-magnific_type', 'gallery' );
 		}
 
-		return apply_filters( 'rl_lightbox_gallery_link', $link, $args );
+		$link = strtr( $tag->get_updated_html(), $texts );
+
+		return $this->filter_link( 'rl_lightbox_gallery_link', $link, $args );
 	}
 
 	/**
@@ -641,52 +769,41 @@ class Responsive_Lightbox_Frontend {
 	 */
 	public function lightbox_content_link( $link, $args ) {
 		if ( in_array( $args['content'], $args['supports'], true ) ) {
-			libxml_use_internal_errors( true );
+			$tag = new WP_HTML_Tag_Processor( $link );
+			if ( ! $tag->next_tag( 'A' ) )
+				return $this->filter_link( 'rl_lightbox_content_link', $link, $args );
 
-			$dom = new DOMDocument();
-			$dom->loadHTML('<?xml encoding="utf-8" ?>' . $link, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
-
-			$anchors = $dom->getElementsByTagName( 'a' );
-
-			if ( $anchors->length > 0 ) {
-				$a = $anchors->item( 0 );
-
-					if ( $a->hasAttribute( 'data-rel' ) ) {
-						$value = $a->getAttribute( 'data-rel' );
-						$a->setAttribute( 'data-rel', esc_attr( $args['selector'] ) . '-content-' . esc_attr( base64_encode( $value ) ) );
-					} else
-						$a->setAttribute( 'data-rel', esc_attr( $args['selector'] ) . '-content-' . (int) $args['link_number'] );
-
-				// remove ending </a> tag
-				$link = preg_replace( '/<\/a>$/', '', $dom->saveHTML($a));
-			}
-
-			libxml_use_internal_errors( false );
+			$data_rel = $tag->get_attribute( 'data-rel' );
+			$group = is_string( $data_rel ) ? base64_encode( $data_rel ) : (int) $args['link_number'];
+			$tag->set_attribute( 'data-rel', $args['selector'] . '-content-' . $group );
 
 			switch ( $args['script'] ) {
 				case 'nivo':
-					$link = preg_replace( '/(<a.*?)>/s', '$1 data-lightbox-type="' . esc_attr( $args['content'] ) . '">', $link );
+					$tag->set_attribute( 'data-lightbox-type', $args['content'] );
 					break;
 
 				case 'featherlight':
-					$link = preg_replace( '/(<a.*?)>/s', '$1 data-featherlight="' . esc_attr( $args['content'] ) . '">', $link );
+					$tag->set_attribute( 'data-featherlight', $args['content'] );
 					break;
 
 				case 'prettyphoto':
-					if ( $args['content'] === 'iframe' )
-						$link = preg_replace_callback( '/(<a[^>]*?\bhref=)(["\'])(.*?)\2/is', function ( $matches ) use ( $args ) {
-							$settings = isset( $args['settings']['script'] ) && is_array( $args['settings']['script'] ) ? $args['settings']['script'] : [];
-							$url = add_query_arg( [
-								'iframe' => 'true',
-								'width' => isset( $settings['width'] ) ? (int) $settings['width'] : 0,
-								'height' => isset( $settings['height'] ) ? (int) $settings['height'] : 0,
-							], html_entity_decode( $matches[3], ENT_QUOTES, get_bloginfo( 'charset' ) ) );
-							return $matches[1] . $matches[2] . esc_attr( $url ) . $matches[2];
-						}, $link, 1 );
+					$href = $tag->get_attribute( 'href' );
+					if ( $args['content'] === 'iframe' && is_string( $href ) ) {
+						$settings = isset( $args['settings']['script'] ) && is_array( $args['settings']['script'] ) ? $args['settings']['script'] : [];
+						$url = add_query_arg( [
+							'iframe' => 'true',
+							'width' => isset( $settings['width'] ) ? (int) $settings['width'] : 0,
+							'height' => isset( $settings['height'] ) ? (int) $settings['height'] : 0,
+						], $href );
+						$tag->set_attribute( 'href', $url );
+					}
+					break;
 			}
+
+			$link = $tag->get_updated_html();
 		}
 
-		return apply_filters( 'rl_lightbox_content_link', $link, $args );
+		return $this->filter_link( 'rl_lightbox_content_link', $link, $args );
 	}
 
 	/**
@@ -1141,8 +1258,13 @@ class Responsive_Lightbox_Frontend {
 				$images[$index]['link'] = $this->lightbox_gallery_link( $this->get_gallery_image_link( $new_image['id'], $args['src'], [ $new_image['thumbnail_url'], $new_image['thumbnail_width'], $new_image['thumbnail_height'] ], $shortcode_atts ), $args );
 
 				// is lightbox active?
-				if ( isset( $shortcode_atts['lightbox_enable'] ) && $shortcode_atts['lightbox_enable'] === 0 )
-					$images[$index]['link'] = preg_replace( '/\bdata-rel=(["\'])(.*?)\1/', 'data-rel="norl"', $images[$index]['link'], 1 );
+				if ( isset( $shortcode_atts['lightbox_enable'] ) && $shortcode_atts['lightbox_enable'] === 0 ) {
+					$tag = new WP_HTML_Tag_Processor( $images[$index]['link'] );
+					if ( $tag->next_tag( 'A' ) ) {
+						$tag->set_attribute( 'data-rel', 'norl' );
+						$images[$index]['link'] = $tag->get_updated_html();
+					}
+				}
 			}
 		}
 
@@ -1234,20 +1356,35 @@ class Responsive_Lightbox_Frontend {
 		$rl = Responsive_Lightbox();
 
 		if ( $rl->options['settings']['force_custom_gallery'] ) {
-			// search for image links
-			preg_match_all( '/<a(.*?)\bhref=(["\'])([^"\']*?)\.(bmp|gif|jpeg|jpg|png|webp|avif)((?:[?#][^"\']*?)?)\2(.*?)>/i', $content, $links, PREG_OFFSET_CAPTURE );
+			// search for links
+			$anchors = $this->find_anchors( $content, 'href' );
 
 			// found any links?
-			if ( ! empty ( $links[0] ) ) {
+			if ( ! empty( $anchors ) ) {
 				// get current script
 				$script = $rl->get_data( 'current_script' );
 
 				$offset_adjustment = 0;
-				foreach ( $links[0] as $link_number => $match ) {
-					$link = $match[0];
-					$link_offset = $match[1] + $offset_adjustment;
+				$next_link_number = 0;
+
+				foreach ( $anchors as $anchor ) {
+					// image link?
+					if ( preg_match( self::IMAGE_URL_PATTERN, $anchor['value'], $url ) !== 1 )
+						continue;
+
+					$link = $anchor['tag'];
+					$link_number = $next_link_number++;
+					$tag = new WP_HTML_Tag_Processor( $link );
+
+					// preserve explicit opt-outs
+					if ( ! $tag->next_tag( 'A' ) || $this->is_norl_anchor( $tag ) )
+						continue;
+
+					$data_rel = $tag->get_attribute( 'data-rel' );
+					$legacy_rel = $tag->get_attribute( 'rel' );
+
 					// get attachment id
-					$image_url = $links[3][$link_number][0] . '.' . $links[4][$link_number][0];
+					$image_url = $url[1] . '.' . $url[2];
 					$image_id = $this->get_attachment_id_by_url( $image_url );
 
 					// get title type
@@ -1268,30 +1405,26 @@ class Responsive_Lightbox_Frontend {
 					else
 						$caption = '';
 
-					// link already contains data-rel attribute?
-					if ( preg_match( '/<a[^>]*?\bdata-rel=(["\'])(.*?)\1[^>]*?>/i', $link, $result ) === 1 ) {
-						// do not modify this link
-						if ( $result[2] === 'norl' )
-							continue;
-
-						$replacement = preg_replace_callback( '/\bdata-rel=(["\'])(.*?)\1/', function ( $attribute ) use ( $rl, $title, $caption, $script, $link_number ) {
-							return 'data-rel="' . esc_attr( $rl->options['settings']['selector'] ) . '-gallery-' . esc_attr( base64_encode( sanitize_text_field( $attribute[2] ) ) ) . '" data-rl_title="' . esc_attr( $title ) . '" data-rl_caption="' . esc_attr( $caption ) . '"' . ( $script === 'imagelightbox' ? ' data-imagelightbox="' . (int) $link_number . '"' : '' );
-						}, $link, 1 );
-					} elseif ( preg_match( '/<a[^>]*?\brel=(["\'])(.*?)\1[^>]*?>/i', $link, $result ) === 1 ) {
-						// do not modify this link
-						if ( $result[2] === 'norl' )
-							continue;
-
-						$replacement = preg_replace_callback( '/\brel=(["\'])(.*?)\1/', function ( $attribute ) use ( $rl, $title, $caption, $script, $link_number ) {
-							return 'data-rel="' . esc_attr( $rl->options['settings']['selector'] ) . '-gallery-' . esc_attr( base64_encode( sanitize_text_field( $attribute[2] ) ) ) . '" data-rl_title="' . esc_attr( $title ) . '" data-rl_caption="' . esc_attr( $caption ) . '"' . ( $script === 'imagelightbox' ? ' data-imagelightbox="' . (int) $link_number . '"' : '' );
-						}, $link, 1 );
+					if ( is_string( $data_rel ) )
+						$group = base64_encode( sanitize_text_field( $data_rel ) );
+					elseif ( is_string( $legacy_rel ) ) {
+						$group = base64_encode( sanitize_text_field( $legacy_rel ) );
+						$tag->remove_attribute( 'rel' );
 					} else
-						$replacement = '<a' . $links[1][$link_number][0] . ' href="' . $image_url . $links[5][$link_number][0] . '" data-rel="' . esc_attr( $rl->options['settings']['selector'] ) . '-gallery-' . esc_attr( base64_encode( $this->gallery_no ) ) . '" data-rl_title="' . esc_attr( $title ) . '" data-rl_caption="' . esc_attr( $caption ) . '"' . ( $script === 'imagelightbox' ? ' data-imagelightbox="' . (int) $link_number . '"' : '' ) . $links[6][$link_number][0] . '>';
+						$group = base64_encode( $this->gallery_no );
 
-					if ( is_string( $replacement ) ) {
-						$content = substr_replace( $content, $replacement, $link_offset, strlen( $link ) );
-						$offset_adjustment += strlen( $replacement ) - strlen( $link );
-					}
+					$tag->set_attribute( 'data-rel', $rl->options['settings']['selector'] . '-gallery-' . $group );
+
+					list( $tokens, $texts ) = $this->prepare_link_texts( $link, [ 'title' => $title, 'caption' => $caption ] );
+
+					$tag->set_attribute( 'data-rl_title', $tokens['title'] );
+					$tag->set_attribute( 'data-rl_caption', $tokens['caption'] );
+					if ( $script === 'imagelightbox' )
+						$tag->set_attribute( 'data-imagelightbox', (string) $link_number );
+
+					$replacement = strtr( $tag->get_updated_html(), $texts );
+					$content = substr_replace( $content, $replacement, $anchor['offset'] + $offset_adjustment, strlen( $link ) );
+					$offset_adjustment += strlen( $replacement ) - strlen( $link );
 				}
 			}
 		}
@@ -1394,7 +1527,7 @@ class Responsive_Lightbox_Frontend {
 		$rl = Responsive_Lightbox();
 
 		if ( $rl->options['settings']['woocommerce_gallery_lightbox'] )
-			$html = preg_replace( '/data-rel=\"(.*?)\"/', 'data-rel="' . esc_attr( $rl->options['settings']['selector'] ) . '-gallery-' . (int) $this->gallery_no . '"', $html );
+			$html = $this->update_product_anchors( $html, [ 'data-rel' => $rl->options['settings']['selector'] . '-gallery-' . (int) $this->gallery_no ], true );
 
 		return $html;
 	}
@@ -1414,19 +1547,7 @@ class Responsive_Lightbox_Frontend {
 			// make sure main product image has same gallery number
 			$gallery_no = $this->gallery_no + 1;
 
-			$html = preg_replace( '/data-rel=\"(.*?)\"/', 'data-rel="' . esc_attr( $rl->options['settings']['selector'] ) . '-gallery-' . (int) $gallery_no . '"', $html );
-
-			preg_match( '/<a(.*?)((?:data-rel)=(?:\'|").*?(?:\'|"))(.*?)>/i', $html, $result );
-
-			// no data-rel?
-			if ( empty( $result ) ) {
-				preg_match( '/^(.*?)<a(.*?)((?:href)=(?:\'|").*?(?:\'|"))(.*?)>(.*?)$/i', $html, $result );
-
-				// found valid link?
-				if ( ! empty( $result ) )
-					$html = $result[1] . '<a' . $result[2] . 'data-rel="' . esc_attr( $rl->options['settings']['selector'] ) . '-gallery-' . (int) $gallery_no . '" ' . $result[3] . $result[4] . '>' . $result[5];
-			}
-
+			$html = $this->update_product_anchors( $html, [ 'data-rel' => $rl->options['settings']['selector'] . '-gallery-' . $gallery_no ] );
 			$html = $this->woocommerce_gallery_link( $html, $attachment_id );
 		}
 
@@ -1464,7 +1585,8 @@ class Responsive_Lightbox_Frontend {
 				$title = wp_strip_all_tags( $title, true );
 
 			// add title and rl_title
-			$link = str_replace( '__RL_IMAGE_TITLE__', esc_attr( $title ), $this->replace_link_title( $link, 'title="__RL_IMAGE_TITLE__" data-rl_title="__RL_IMAGE_TITLE__"' ) );
+			list( $tokens, $texts ) = $this->prepare_link_texts( $link, [ 'title' => $title ] );
+			$link = strtr( $this->update_product_anchors( $link, [ 'title' => $tokens['title'], 'data-rl_title' => $tokens['title'] ] ), $texts );
 		}
 
 		// gallery image caption
@@ -1487,11 +1609,12 @@ class Responsive_Lightbox_Frontend {
 				$caption = wp_strip_all_tags( $caption, true );
 
 			// add rl_caption
-			$link = str_replace( '__RL_IMAGE_CAPTION__', esc_attr( $caption ), preg_replace( '/(<a[^>]*?)>/is', '$1 data-rl_caption="__RL_IMAGE_CAPTION__">', $link ) );
+			list( $tokens, $texts ) = $this->prepare_link_texts( $link, [ 'caption' => $caption ] );
+			$link = strtr( $this->update_product_anchors( $link, [ 'data-rl_caption' => $tokens['caption'] ] ), $texts );
 		}
 
 		if ( $rl->get_data( 'current_script' ) === 'magnific' )
-			$link = preg_replace( '/(<a[^>]*?)>/is', '$1 data-magnific_type="gallery">', $link );
+			$link = $this->update_product_anchors( $link, [ 'data-magnific_type' => 'gallery' ] );
 
 		return $link;
 	}
@@ -2126,21 +2249,47 @@ class Responsive_Lightbox_Frontend {
 	 * @return array
 	 */
 	private function get_comment_lightbox_allowed_html() {
-		static $allowed = null;
+		static $post_allowed = null;
 
-		if ( $allowed !== null )
-			return $allowed;
+		if ( $post_allowed === null ) {
+			$post_allowed = wp_kses_allowed_html( 'post' );
 
-		$allowed = wp_kses_allowed_html( 'post' );
+			if ( ! is_array( $post_allowed ) )
+				$post_allowed = [];
 
-		if ( ! is_array( $allowed ) )
-			$allowed = [];
+			foreach ( $post_allowed as &$attributes ) {
+				if ( is_array( $attributes ) )
+					unset( $attributes['data-*'] );
+			}
+			unset( $attributes );
 
-		if ( ! isset( $allowed['a'] ) || ! is_array( $allowed['a'] ) )
-			$allowed['a'] = [];
+			if ( ! isset( $post_allowed['a'] ) || ! is_array( $post_allowed['a'] ) )
+				$post_allowed['a'] = [];
 
-		foreach ( [ 'data-rel', 'data-rl_title', 'data-rl_caption', 'data-magnific_type', 'data-imagelightbox', 'data-lightbox-type', 'data-featherlight' ] as $attr )
-			$allowed['a'][$attr] = true;
+			foreach ( [ 'data-rel', 'data-rl_content', 'data-rl_title', 'data-rl_caption', 'data-magnific_type', 'data-imagelightbox', 'data-lightbox-type', 'data-featherlight' ] as $attr )
+				$post_allowed['a'][$attr] = true;
+		}
+
+		$allowed = $post_allowed;
+
+		// attributes of official add-ons, released versions do not declare them
+		$addons = [
+			'fancybox_pro'	=> [ 'data-type', 'data-src' ],
+			'lightgallery'	=> [ 'data-iframe', 'data-download-url' ],
+			'photoswipe'	=> [ 'data-size' ]
+		];
+		$script = Responsive_Lightbox()->get_data( 'current_script' );
+		$attributes = is_string( $script ) && isset( $addons[$script] ) ? $addons[$script] : [];
+
+		/**
+		 * Filter additional data attributes allowed on links in comments, e.g. those added by lightbox add-ons.
+		 *
+		 * @param array $attributes Full data attribute names. Wildcards and Featherlight options are ignored.
+		 */
+		foreach ( (array) apply_filters( 'rl_comment_lightbox_attributes', $attributes ) as $attr ) {
+			if ( is_string( $attr ) && preg_match( '/^data-(?!featherlight-)[a-z0-9_]+(?:-[a-z0-9_]+)*$/D', $attr ) === 1 )
+				$allowed['a'][$attr] = true;
+		}
 
 		return $allowed;
 	}

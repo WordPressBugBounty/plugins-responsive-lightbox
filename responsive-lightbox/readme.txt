@@ -3,8 +3,8 @@ Contributors: dfactory
 Donate link: http://www.dfactory.co/
 Tags: gallery, galleries, lightbox, image, images
 Requires at least: 6.4
-Tested up to: 7.1
-Stable tag: 2.7.11.1
+Tested up to: 7.2
+Stable tag: 2.7.12
 Requires PHP: 7.4
 License: MIT License
 License URI: http://opensource.org/licenses/MIT
@@ -140,8 +140,19 @@ Responsive Lightbox and Gallery plugin comes with many styles and effects alread
 
 == Changelog ==
 
-= 2.7.11.1 =
-* Fix: Add missing js/splidejs file
+= 2.7.12 =
+* Security: Prevent page markup from starting or redirecting infinite scroll. Page addresses come from the server and loaded items are sanitized.
+* Security: Never run script responses as AJAX content in Nivo, prettyPhoto and Magnific.
+* Security: Prevent page markup from overriding Basic Slider options during initialization.
+* Security: Keep post, comment, gallery, and WooCommerce link attributes within their original HTML boundaries.
+* Security: Protect links changed by custom link filters that use regular expressions.
+* Security: Restrict comment lightbox metadata.
+* Security: Ignore HTML-configured Featherlight options, callbacks and content until the frontend script takes over.
+* Security: Use the configured lightbox engine for pagination instead of accepting an engine from request parameters. Engines set per page are not carried into Ajax and infinite pagination requests.
+* Fix: Detect image and video links by their actual address when other attributes contain similar text.
+* Fix: Prevent a script error when opening Featherlight content on pages without lightbox links.
+* Fix: Keep sliders and lightboxes working when one slider is incomplete, and refresh mounted sliders instead of adding slides and controls again.
+* Fix: Remove the loading state of infinite scroll galleries that have no more pages, and show pagination links when a page cannot be loaded.
 
 = 2.7.11 =
 * Fix: Show only unfiled media when refreshing Root Folder in the Media Library grid.
@@ -665,5 +676,5 @@ Initial release
 
 == Upgrade Notice ==
 
-= 2.7.11 =
-Fixes gallery block insertion and saved-block compatibility, script conflicts affecting galleries and admin controls, and Root Folder filtering after a Media Library grid refresh.
+= 2.7.12 =
+Security update for lightbox links, comments, Featherlight, Basic Slider and infinite scroll. Update matching lightbox add-ons together with the plugin.

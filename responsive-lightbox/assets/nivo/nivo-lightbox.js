@@ -264,6 +264,7 @@
 				$.ajax({
 					url: href,
 					cache: false,
+					dataType: 'text',
 					success: function (data) {
 						var wrap = $('<div class="nivo-lightbox-ajax" />');
 						wrap.append(RLG.sanitizeHtml(data));

@@ -90,7 +90,6 @@ class Responsive_Lightbox_Galleries {
 		add_action( '_wp_put_post_revision', array( $this, 'save_revision' ) );
 		add_action( 'delete_attachment', array( $this, 'delete_attachment' ) );
 		add_action( 'shutdown', array( $this, 'shutdown_preview' ) );
-		add_action( 'wp_loaded', array( $this, 'maybe_change_lightbox' ), 1 );
 
 		// filters
 		add_filter( 'manage_rl_gallery_posts_columns', array( $this, 'gallery_columns' ) );
@@ -229,10 +228,6 @@ class Responsive_Lightbox_Galleries {
 
 		// get main instance
 		$rl = Responsive_Lightbox();
-
-		// set lightbox script for infinite scroll pages
-		if ( isset( $_GET['rl_gallery_no'], $_GET['rl_page'], $_GET['rl_lightbox_script'] ) )
-			$rl->set_lightbox_script( sanitize_key( $_GET['rl_lightbox_script'] ) );
 
 		$config_menu_items = apply_filters( 'rl_gallery_types', $rl->get_data( 'gallery_types' ) );
 		$config_menu_items['default'] = __( 'Global', 'responsive-lightbox' );

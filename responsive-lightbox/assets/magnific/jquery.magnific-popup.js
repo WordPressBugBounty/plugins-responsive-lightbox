@@ -1065,6 +1065,7 @@
 				var opts = $.extend(
 					{
 						url: item.src,
+						dataType: 'text',
 						success: function (data, textStatus, jqXHR) {
 							var temp = {
 								data: data,
@@ -1073,9 +1074,7 @@
 
 							_mfpTrigger('ParseAjax', temp);
 
-							if (window.RLG && RLG.sanitizeHtml) {
-								temp.data = RLG.sanitizeHtml(temp.data);
-							}
+							temp.data = window.RLG && RLG.sanitizeHtml ? RLG.sanitizeHtml(temp.data) : '';
 
 							mfp.appendContent($(temp.data), AJAX_NS);
 

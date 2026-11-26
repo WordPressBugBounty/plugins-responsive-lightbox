@@ -604,13 +604,7 @@ trait Responsive_Lightbox_Galleries_Image_Methods {
 		if ( empty( $args['pagination_type'] ) )
 			$args['pagination_type'] = 'paged';
 
-		// infinite scroll?
-		if ( $args['pagination_type'] === 'infinite' )
-			$base_args['rl_lightbox_script'] = $rl->get_data( 'current_script' );
-
-		echo
-		'<div class="rl-pagination ' . esc_attr( $class ) . '"' . ( $args['pagination_type'] === 'infinite' ? ' data-button="' . esc_attr( $args['load_more'] ) . '"' : '' ) .'>' .
-		paginate_links(
+		$links = paginate_links(
 			[
 				'format' => '?rl_page=%#%',
 				'base' => add_query_arg( $base_args, $args['pagination_type'] !== 'paged' ? get_permalink( $gallery_id ) : home_url( $wp->request ) ),
@@ -628,8 +622,81 @@ trait Responsive_Lightbox_Galleries_Image_Methods {
 				'before_page_number' => '',
 				'after_page_number' => ''
 			]
-		) .
+		);
+
+		$key = '';
+
+		if ( $args['pagination_type'] === 'infinite' ) {
+			$data = $this->get_infinite_gallery_data( $links, $gallery_id, $args['load_more'] );
+
+			if ( $data ) {
+				// unpredictable, so copied markup cannot claim the settings of this gallery
+				$key = bin2hex( random_bytes( 16 ) );
+
+				$this->add_infinite_gallery_data( $key, $data );
+			}
+		}
+
+		echo
+		'<div class="rl-pagination ' . esc_attr( $class ) . '"' . ( $args['pagination_type'] === 'infinite' ? ' data-button="' . esc_attr( $args['load_more'] ) . '"' : '' ) . ( $key !== '' ? ' data-rl_infinite="' . esc_attr( $key ) . '"' : '' ) . '>' .
+		$links .
 		'</div>' . ( $args['pagination_type'] === 'infinite' && $args['load_more'] === 'manually' ? '<div class="rl-gallery-button"><button class="rl-button rl-load-more">' . esc_html__( 'Load more', 'responsive-lightbox' ) . '</button></div>' : '' );
+	}
+
+	/**
+	 * Get infinite scroll settings of a gallery with a next page.
+	 *
+	 * The script must not read page URLs from the page, since content authors can copy gallery markup.
+	 *
+	 * @param string|null $links Generated pagination links
+	 * @param int $gallery_id
+	 * @param string $load_more
+	 * @return array
+	 */
+	public function get_infinite_gallery_data( $links, $gallery_id, $load_more ) {
+		$page = max( 1, (int) $this->gallery_args['page'] );
+		$total = (int) $this->gallery_args['total'];
+
+		if ( ! is_string( $links ) || $page >= $total )
+			return [];
+
+		$tag = new WP_HTML_Tag_Processor( $links );
+
+		// next link
+		if ( ! $tag->next_tag( [ 'tag_name' => 'a', 'class_name' => 'next' ] ) )
+			return [];
+
+		$url = $tag->get_attribute( 'href' );
+		$url = is_string( $url ) ? esc_url_raw( $url, [ 'http', 'https' ] ) : '';
+
+		if ( $url === '' )
+			return [];
+
+		return [
+			'galleryId'	=> (int) $gallery_id,
+			'url'		=> $url,
+			'page'		=> $page,
+			'total'		=> $total,
+			'manually'	=> $load_more === 'manually'
+		];
+	}
+
+	/**
+	 * Print infinite scroll settings of a gallery in the footer, before the document is ready.
+	 *
+	 * @param string $key Key of the rendered gallery
+	 * @param array $data
+	 * @return void
+	 */
+	private function add_infinite_gallery_data( $key, $data ) {
+		$handle = 'responsive-lightbox-infinite-galleries';
+
+		// inline data only
+		if ( ! wp_script_is( $handle, 'registered' ) )
+			wp_register_script( $handle, false, [], Responsive_Lightbox()->defaults['version'], true );
+
+		wp_enqueue_script( $handle );
+		wp_add_inline_script( $handle, 'var rlInfiniteGalleries = window.rlInfiniteGalleries || {}; rlInfiniteGalleries[' . wp_json_encode( $key ) . '] = ' . wp_json_encode( $data, JSON_HEX_TAG | JSON_HEX_AMP ) . ';' );
 	}
 
 	/**

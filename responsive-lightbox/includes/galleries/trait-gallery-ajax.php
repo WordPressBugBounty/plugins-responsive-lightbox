@@ -18,20 +18,7 @@ trait Responsive_Lightbox_Gallery_Ajax {
 	 * @return bool
 	 */
 	public function gallery_ajax_verified() {
-		return ( wp_doing_ajax() && isset( $_POST['action'], $_POST['gallery_id'], $_POST['gallery_no'], $_POST['page'], $_POST['nonce'], $_POST['preview'], $_POST['post_id'], $_POST['lightbox'] ) && $_POST['action'] === 'rl-get-gallery-page-content' && wp_verify_nonce( $_POST['nonce'], 'rl_nonce' ) );
-	}
-
-	/**
-	 * Try to change lightbox in valid gallery AJAX request (rl-get-gallery-page-content action).
-	 *
-	 * @return void
-	 */
-	public function maybe_change_lightbox() {
-		// check whether is it valid gallery ajax request
-		if ( $this->gallery_ajax_verified() ) {
-			// set new lightbox script
-			Responsive_Lightbox()->set_lightbox_script( sanitize_key( $_POST['lightbox'] ) );
-		}
+		return ( wp_doing_ajax() && isset( $_POST['action'], $_POST['gallery_id'], $_POST['gallery_no'], $_POST['page'], $_POST['nonce'], $_POST['preview'], $_POST['post_id'] ) && $_POST['action'] === 'rl-get-gallery-page-content' && wp_verify_nonce( $_POST['nonce'], 'rl_nonce' ) );
 	}
 
 	/**

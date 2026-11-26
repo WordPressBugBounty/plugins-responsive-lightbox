@@ -704,7 +704,7 @@
 										.find('#pp_full_res')
 										.html(settings.inline_markup.replace(/{content}/g, clean));
 									_showContent();
-								}).fail(function () {
+								}, 'text').fail(function () {
 									$pp_pic_holder
 										.find('#pp_full_res')
 										.empty()
