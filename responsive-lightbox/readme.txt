@@ -4,7 +4,7 @@ Donate link: http://www.dfactory.co/
 Tags: gallery, galleries, lightbox, image, images
 Requires at least: 6.4
 Tested up to: 7.2
-Stable tag: 2.7.12
+Stable tag: 2.7.13
 Requires PHP: 7.4
 License: MIT License
 License URI: http://opensource.org/licenses/MIT
@@ -139,6 +139,13 @@ Responsive Lightbox and Gallery plugin comes with many styles and effects alread
 2. screenshot-2.jpg
 
 == Changelog ==
+
+= 2.7.13 =
+* Security: Update DOMPurify to 3.5.0 to address known sanitizer vulnerabilities.
+* Fix: Include the DOMPurify source map referenced by its minified script.
+* Fix: Show prettyPhoto captions as text in link tooltips and image alt text instead of character references.
+* Fix: Show titles and captions such as 2024, true or null in prettyPhoto, Magnific Popup and GLightbox. In prettyPhoto such a text stopped the lightbox from starting.
+* Fix: Load the current GLightbox and perfect-scrollbar files instead of copies cached by browsers.
 
 = 2.7.12 =
 * Security: Prevent page markup from starting or redirecting infinite scroll. Page addresses come from the server and loaded items are sanitized.
@@ -676,5 +683,5 @@ Initial release
 
 == Upgrade Notice ==
 
-= 2.7.12 =
-Security update for lightbox links, comments, Featherlight, Basic Slider and infinite scroll. Update matching lightbox add-ons together with the plugin.
+= 2.7.13 =
+Security update to DOMPurify 3.5.0, with fixes for lightbox title and caption text handling.
